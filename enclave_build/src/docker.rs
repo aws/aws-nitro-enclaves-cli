@@ -227,6 +227,11 @@ impl DockerUtil {
     fn build_tarball(dockerfile_dir: String) -> Result<Vec<u8>, DockerError> {
         let encoder = GzEncoder::new(Vec::default(), Compression::best());
         let mut archive = tar::Builder::new(encoder);
+        // Store symlinks as symlinks, as `docker build` does, rather than
+        // reading through them. Otherwise a link in the build directory can
+        // pull a file from outside it into the build context
+        // (CVE-2026-70622).
+        archive.follow_symlinks(false);
 
         archive.append_dir_all(".", &dockerfile_dir).map_err(|e| {
             error!("{:?}", e);
@@ -338,6 +343,60 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose;
     use std::{env, io::Read};
+
+    /// Symlinks in the build directory must be archived as symlinks, so a
+    /// link cannot pull a file from outside the directory into the context.
+    #[test]
+    fn test_build_tarball_keeps_symlinks() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+
+        let context = tempfile::tempdir().unwrap();
+        std::fs::write(context.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        std::os::unix::fs::symlink(&secret, context.path().join("leak.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), context.path().join("leak_dir")).unwrap();
+
+        let tarball =
+            DockerUtil::build_tarball(context.path().to_str().unwrap().to_string()).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&tarball[..]));
+
+        let mut seen = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().into_owned();
+            let name = match path.file_name() {
+                Some(name) => name.to_str().unwrap().to_string(),
+                // The root entry, "."
+                None => continue,
+            };
+            match name.as_str() {
+                "leak.txt" | "leak_dir" => {
+                    assert_eq!(entry.header().entry_type(), tar::EntryType::Symlink);
+                }
+                "Dockerfile" => {
+                    let mut contents = String::new();
+                    entry.read_to_string(&mut contents).unwrap();
+                    assert_eq!(contents, "FROM scratch\n");
+                }
+                _ => {}
+            }
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents).unwrap();
+            assert!(!String::from_utf8_lossy(&contents).contains("SECRET"));
+            seen.push(name);
+        }
+
+        for name in ["Dockerfile", "leak.txt", "leak_dir"] {
+            assert!(
+                seen.iter().any(|s| s == name),
+                "{} missing from {:?}",
+                name,
+                seen
+            );
+        }
+        assert!(!seen.iter().any(|s| s == "secret.txt"));
+    }
 
     /// Test extracted configuration is as expected
     #[test]

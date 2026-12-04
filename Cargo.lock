@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "aws-nitro-enclaves-cli"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "aws-nitro-enclaves-driver-bindings",
  "aws-nitro-enclaves-eif-loader",

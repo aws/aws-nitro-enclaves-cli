@@ -20,7 +20,7 @@
 
 Summary:    AWS Nitro Enclaves tools for managing enclaves
 Name:       aws-nitro-enclaves-cli
-Version:    1.5.3
+Version:    1.5.4
 Release:    0%{?dist}
 
 License:    Apache 2.0
@@ -195,6 +195,9 @@ fi
 %{ne_include_dir}/*
 
 %changelog
+* Fri Dec 04 2026 Connor Williamson <connordw@amazon.com> - 1.5.4-0
+- enclave_build: Do not follow symlinks in the Docker build context
+
 * Mon Nov 09 2026 Eugene Koira <eugkoira@amazon.com> - 1.5.3-0
 - Select registry credentials by exact registry host
 - Open the log file without following symlinks and keep its mode

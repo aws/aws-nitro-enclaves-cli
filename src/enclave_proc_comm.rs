@@ -10,9 +10,10 @@ use nix::unistd::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::borrow::BorrowMut;
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use crate::common::commands_parser::EmptyArgs;
@@ -154,6 +155,10 @@ where
             NitroCliErrorEnum::EpollError
         )
     })?;
+    // SAFETY: `epoll_create` returned a new descriptor that nothing else owns.
+    let epoll_fd = unsafe { OwnedFd::from_raw_fd(epoll_fd) };
+    // Connections that have not replied yet. Each stream keeps ownership of its socket.
+    let mut pending: HashMap<RawFd, UnixStream> = HashMap::new();
     let comms: Vec<NitroCliResult<()>> = enclave_proc_connect_to_all()
         .map_err(|e| {
             e.add_subaction("Failed to send command to all enclave processes".to_string())
@@ -163,18 +168,23 @@ where
             // Send the command.
             enclave_proc_command_send_single(cmd, args, socket.borrow_mut())?;
 
-            let raw_fd = socket.into_raw_fd();
+            let raw_fd = socket.as_raw_fd();
             let mut process_evt = EpollEvent::new(EpollFlags::EPOLLIN, raw_fd as u64);
 
             // Add each valid connection to epoll.
-            epoll::epoll_ctl(epoll_fd, EpollOp::EpollCtlAdd, raw_fd, &mut process_evt).map_err(
-                |e| {
-                    new_nitro_cli_failure!(
-                        &format!("Failed to register socket with epoll: {e:?}"),
-                        NitroCliErrorEnum::EpollError
-                    )
-                },
-            )?;
+            epoll::epoll_ctl(
+                epoll_fd.as_raw_fd(),
+                EpollOp::EpollCtlAdd,
+                raw_fd,
+                &mut process_evt,
+            )
+            .map_err(|e| {
+                new_nitro_cli_failure!(
+                    &format!("Failed to register socket with epoll: {e:?}"),
+                    NitroCliErrorEnum::EpollError
+                )
+            })?;
+            pending.insert(raw_fd, socket);
 
             Ok(())
         })
@@ -194,7 +204,11 @@ where
 
     while num_replies_expected > 0 {
         let num_events = loop {
-            match epoll::epoll_wait(epoll_fd, &mut events[..], ENCLAVE_PROC_WAIT_TIMEOUT_MSEC) {
+            match epoll::epoll_wait(
+                epoll_fd.as_raw_fd(),
+                &mut events[..],
+                ENCLAVE_PROC_WAIT_TIMEOUT_MSEC,
+            ) {
                 Ok(num_events) => break num_events,
                 Err(nix::errno::Errno::EINTR) => continue,
                 // TODO: Handle bad descriptors (closed remote connections).
@@ -216,7 +230,9 @@ where
         }
 
         let input_stream_raw_fd = events[0].data() as RawFd;
-        let mut input_stream = unsafe { UnixStream::from_raw_fd(input_stream_raw_fd) };
+        let Some(mut input_stream) = pending.remove(&input_stream_raw_fd) else {
+            continue;
+        };
 
         // Handle the reply we received.
         if let Ok(reply) = read_u64_le(&mut input_stream) {
@@ -227,7 +243,7 @@ where
         }
 
         epoll::epoll_ctl(
-            epoll_fd,
+            epoll_fd.as_raw_fd(),
             EpollOp::EpollCtlDel,
             input_stream_raw_fd,
             Option::None,

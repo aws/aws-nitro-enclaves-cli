@@ -10,6 +10,32 @@
 %define ne_log_file %{ne_name}.log
 %define ne_run_dir %{_rundir}/%{ne_name}
 
+# Set up the log directory and the log file in it. The directory is root:root
+# 0700 while the log file is checked and set up. An existing log file is kept
+# only when it is a regular file with one link that already is root:ne with at
+# least mode 0664. Anything else at its name is moved into a new .stale.XXXXXX
+# directory with mode 0700 and stays there, and an empty log file is created.
+# Only then does the directory become root:ne 1775.
+%define ne_setup_log_dir \
+mkdir -p -m 0700 %{ne_log_dir} \
+if chown root:root %{ne_log_dir} && chmod 0700 %{ne_log_dir}; then \
+    ne_log=$(find %{ne_log_dir}/%{ne_log_file} -maxdepth 0 -type f -links 1 -user root -group %{ne_group} -perm -0664 2>/dev/null) \
+    if [ -z "$ne_log" ]; then \
+        ne_stale=$(mktemp -d %{ne_log_dir}/.stale.XXXXXX) && mv %{ne_log_dir}/%{ne_log_file} "$ne_stale"/ 2>/dev/null && echo "Moved %{ne_log_dir}/%{ne_log_file} to $ne_stale" >&2 \
+        if [ ! -e %{ne_log_dir}/%{ne_log_file} ] && [ ! -L %{ne_log_dir}/%{ne_log_file} ] && touch %{ne_log_dir}/%{ne_log_file}; then \
+            ne_log=%{ne_log_dir}/%{ne_log_file} \
+        fi \
+        [ -z "$ne_stale" ] || rmdir "$ne_stale" 2>/dev/null \
+    fi \
+    if [ -n "$ne_log" ] && chown -h root:%{ne_group} "$ne_log" && chmod 0664 "$ne_log"; then \
+        chown root:%{ne_group} %{ne_log_dir} \
+        chmod 1775 %{ne_log_dir} \
+    else \
+        echo "Could not set up %{ne_log_dir}/%{ne_log_file}, %{ne_log_dir} stays root-only" >&2 \
+    fi \
+fi \
+%{nil}
+
 %define _src_dir %{_builddir}/%{name}-%{version}
 %define _licenses_filename THIRD_PARTY_LICENSES
 %define _third_party_licenses_file %{_datadir}/licenses/%{name}-%{version}/%{_licenses_filename}
@@ -40,6 +66,8 @@ BuildRequires: systemd
 
 %systemd_requires
 
+Requires(post): coreutils
+Requires(post): findutils
 Requires: systemd
 Requires: docker
 Requires: openssl
@@ -99,12 +127,7 @@ cp -r tests/integration/* %{buildroot}%{ne_data_dir}/tests/integration/
 groupadd -f %{ne_group}
 
 %post
-# Manually perform log file initialization steps
-mkdir -p %{ne_log_dir}
-chmod 775 %{ne_log_dir}
-touch %{ne_log_dir}/%{ne_log_file}
-chmod 664 %{ne_log_dir}/%{ne_log_file}
-chown -R root:%{ne_group} %{ne_log_dir}
+%{ne_setup_log_dir}
 
 # Create tmpfs directory
 echo "d " %{ne_run_dir} " 0775 root "%{ne_group} > /usr/lib/tmpfiles.d/%{ne_name}.conf
@@ -154,11 +177,7 @@ fi
 # When uninstalling v1.0-5 of aws-nitro-enclaves-cli (during an update),
 # make sure to bring in again files removed by the buggy version
 if [ $1 -eq 2 ]; then
-    mkdir -p %{ne_log_dir}
-    chmod 775 %{ne_log_dir}
-    touch %{ne_log_dir}/%{ne_log_file}
-    chmod 664 %{ne_log_dir}/%{ne_log_file}
-    chown -R root:%{ne_group} %{ne_log_dir}
+    %{ne_setup_log_dir}
 
     # (Re)create tmpfs directory
     echo "d " %{ne_run_dir} " 0775 root "%{ne_group} > /usr/lib/tmpfiles.d/%{ne_name}.conf

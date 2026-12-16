@@ -423,26 +423,39 @@ function driver_build {
     print "Done."
 }
 
-# Configure a given directory for root:$NE_GROUP_NAME ownership and 775 permissions.
-function configure_resource_directory {
-    sudo_run "mkdir -p $1" || fail "Could not create directory \"$1\"."
-    sudo_run "chown root:$NE_GROUP_NAME $1" || fail "Could not set ownership for directory \"$1\"."
-
-    # We set permissions to 775 since the owner and the group should get full permissions. Any other
-    # users may read the contents of the directory and access its files, but they cannot remove any
-    # files inside the directory, which prevents unauthorised removal of the log file and any enclave
-    # socket (therefore, other users cannot terminate enclaves).
-    sudo_run "chmod 775 $1" || fail "Could not set permissions for directory \"$1\"."
-}
-
 # Configure the resource directories for Nitro CLI logging and sockets.
 function configure_resource_directories {
     # Configure the directory that will hold enclave process sockets.
     sudo_run "echo \"d /run/$RES_DIR_NAME 0775 root $NE_GROUP_NAME\" > /usr/lib/tmpfiles.d/$RES_DIR_NAME.conf" || fail "Could not configure the directory for the enclave process sockets - /run/$RES_DIR_NAME"
     sudo_run "systemd-tmpfiles --create /usr/lib/tmpfiles.d/$RES_DIR_NAME.conf" || fail "Could not make /run/$RES_DIR_NAME available on the system"
 
-    # Configure the directory that will hold logs.
-    configure_resource_directory "/var/log/$RES_DIR_NAME"
+    # The directory that will hold logs is set up with the log file, see configure_log_file.
+}
+
+# Set up the log file at $1 for root:$NE_GROUP_NAME ownership and 766 permissions. Its directory is
+# root:root 0700 while the file is checked and set up, and root:$NE_GROUP_NAME 1775 once it is. An
+# existing file is kept only when it is a regular file with one link that already has that ownership
+# and at least mode 664, the mode the RPM scriptlets set. Anything else at its name is moved into a
+# new .stale.XXXXXX directory with mode 0700 and stays there, and an empty file is created.
+function configure_log_file {
+    local log_file="$1"
+    local log_dir
+    local stale
+
+    log_dir="$(dirname "$log_file")"
+    sudo_run "mkdir -p -m 0700 $log_dir && chown root:root $log_dir && chmod 0700 $log_dir" || fail "Could not set up directory \"$log_dir\"."
+
+    # Decide on exit codes only: the shell that sudo_run starts may print lines of its own.
+    if ! sudo_run "find $log_file -maxdepth 0 -type f -links 1 -user root -group $NE_GROUP_NAME -perm -0664 2> /dev/null | grep -q ."; then
+        stale="$log_dir/.stale.$(mktemp -u XXXXXX)"
+        if sudo_run "mkdir -m 0700 $stale && mv $log_file $stale/ 2> /dev/null"; then
+            echo "Moved $log_file to $stale."
+        fi
+        sudo_run "rmdir $stale 2> /dev/null" || true
+        sudo_run "[ ! -e $log_file ] && [ ! -L $log_file ] && touch $log_file" || fail "Failed to initialize log file."
+    fi
+    sudo_run "chown -h root:$NE_GROUP_NAME $log_file && chmod 766 $log_file" || fail "Failed to set log file permissions."
+    sudo_run "chown root:$NE_GROUP_NAME $log_dir && chmod 1775 $log_dir" || fail "Could not set permissions for directory \"$log_dir\"."
 }
 
 # Insert the driver and configure udev after it is inserted.
@@ -504,11 +517,10 @@ function driver_insert {
     configure_resource_directories
     print "Done."
 
-    # Lastly, we touch the log file so that any user may start a CLI instance at any time.
+    # Lastly, we set up the log file so that any user may start a CLI instance at any time.
     # Otherwise, users outside of the group won't be able to start a CLI instance (since they won't have
     # permission to create the log file) until a valid user does so first.
-    sudo_run "touch $log_file" || fail "Failed to initialize log file."
-    sudo_run "chown root:$NE_GROUP_NAME $log_file && chmod 766 $log_file" || fail "Failed to set log file permissions."
+    configure_log_file "$log_file"
 
     # If we have configured the group membership but the user still doesn't see it, we would normally need to
     # log-out and log-in or reboot. We avoid this by resetting the shell with the existing user. This must

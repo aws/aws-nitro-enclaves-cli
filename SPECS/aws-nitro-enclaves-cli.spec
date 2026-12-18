@@ -46,7 +46,7 @@ fi \
 
 Summary:    AWS Nitro Enclaves tools for managing enclaves
 Name:       aws-nitro-enclaves-cli
-Version:    1.5.4
+Version:    1.5.5
 Release:    0%{?dist}
 
 License:    Apache 2.0
@@ -214,6 +214,13 @@ fi
 %{ne_include_dir}/*
 
 %changelog
+* Fri Dec 18 2026 Eugene Koira <eugkoira@amazon.com> - 1.5.5-0
+- Set up the log directory while it is root-only
+- nitro-cli-config: Set up the log file like the RPM scriptlets
+- Create backtrace log files with File::create_new
+- Fix file descriptor leaks in enclave_proc_command_send_all
+- Update serde_json, url, rustix, tokio and serde
+
 * Fri Dec 04 2026 Connor Williamson <connordw@amazon.com> - 1.5.4-0
 - enclave_build: Do not follow symlinks in the Docker build context
 
